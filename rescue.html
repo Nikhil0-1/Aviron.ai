@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AVIRON - Rescue Team Portal</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='12' fill='%2316213e'/><text x='50%25' y='56%25' text-anchor='middle' font-size='36' font-family='sans-serif' font-weight='bold' fill='%2300ffff'>R</text></svg>">
     <style>
         * {
             margin: 0;
@@ -983,11 +984,11 @@
         </div>
     </div>
 
-    <!-- Firebase SDKs -->
-    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
-    <script src="firebase-config.js"></script>
+    <!-- Firebase SDKs (bundled locally so CDN/adblocker blocks cannot break init) -->
+    <script src="./vendor/firebase/firebase-app-compat.js"></script>
+    <script src="./vendor/firebase/firebase-auth-compat.js"></script>
+    <script src="./vendor/firebase/firebase-database-compat.js"></script>
+    <script src="./firebase-config.js"></script>
 
     <script>
         // Centralized Firebase instance from firebase-config.js

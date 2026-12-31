@@ -27,14 +27,20 @@
     };
 
     try {
-        if (typeof firebase === "undefined") {
-            throw new Error("Firebase SDK failed to load. Check your network connection or script tags.");
+        if (typeof firebase === "undefined" || typeof firebase.initializeApp !== "function") {
+            throw new Error("Firebase App SDK failed to load from ./vendor/firebase/firebase-app-compat.js.");
         }
         if (missingKeys.length > 0) {
             throw new Error("Missing Firebase config fields: " + missingKeys.join(", "));
         }
 
         state.app = firebase.apps.length ? firebase.app() : firebase.initializeApp(firebaseConfig);
+        if (typeof state.app.auth !== "function") {
+            throw new Error("Firebase Auth SDK failed to load from ./vendor/firebase/firebase-auth-compat.js.");
+        }
+        if (typeof state.app.database !== "function") {
+            throw new Error("Firebase Database SDK failed to load from ./vendor/firebase/firebase-database-compat.js.");
+        }
         state.auth = state.app.auth();
         state.db = state.app.database(firebaseConfig.databaseURL);
         state.initialized = true;

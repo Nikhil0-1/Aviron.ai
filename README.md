@@ -7,6 +7,7 @@ AVIRON consists of two portals backed by **Firebase Authentication** and **Fireb
 
 ## Files Added for Firebase Integration
 
+- `vendor/firebase/` — Bundled official Firebase JS SDK v10.7.1 compat scripts (`app`, `auth`, `database`) so portals initialize reliably even when `gstatic.com` is blocked by networks, firewalls, or adblockers.
 - `firebase-config.js` — Single source of truth for Firebase configuration and safe initialization (including the explicit `databaseURL`).
 - `database.rules.json` — Realtime Database security rules and query indexes (`userId`, `timestamp`, `status` on `emergencyReports`).
 - `firebase.json` — Firebase CLI config pointing to `database.rules.json` and static hosting.
