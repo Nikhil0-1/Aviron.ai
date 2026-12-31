@@ -10,6 +10,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
+    <script src="firebase-config.js"></script>
 
     <style>
         /* Reset and Base Styles */
@@ -1125,66 +1126,109 @@
     </div>
 
     <script>
-        // Firebase Configuration
-        const firebaseConfig = {
-            apiKey: "AIzaSyBGiZR281y1uqGKVu31KrGXAuqWDvKdQTA",
-            authDomain: "aviron-e8566.firebaseapp.com",
-            projectId: "aviron-e8566",
-            storageBucket: "aviron-e8566.firebasestorage.app",
-            messagingSenderId: "330399857917",
-            appId: "1:330399857917:web:a69033540c758430bb5294"
-        };
+        // Centralized Firebase instance from firebase-config.js
+        const avironFirebase = window.AVIRON_FIREBASE || { initialized: false, auth: null, db: null, error: new Error('firebase-config.js did not load') };
+        const firebaseInitialized = avironFirebase.initialized;
+        const auth = avironFirebase.auth;
+        const db = avironFirebase.db;
 
-        // Check if Firebase is properly initialized
-        let firebaseInitialized = false;
-
-        // Initialize Firebase with error handling
-        try {
-            firebase.initializeApp(firebaseConfig);
-            const auth = firebase.auth();
-            const db = firebase.database();
-            firebaseInitialized = true;
-        } catch (error) {
-            firebaseInitialized = false;
-        }
-
-        // Global variables
+        // Global state
         let currentUser = null;
         let userLocation = null;
-        let reportsListener = null;
+        let isRegistering = false;
+        let reportsQueryRef = null;
+        let reportsListenerCallback = null;
+        let emergencyContacts = [];
+        let autoLocationChecked = false;
+
+        function escapeHtml(value) {
+            return String(value == null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function ensureFirebaseReady(messageContainerId) {
+            if (!firebaseInitialized || !auth || !db) {
+                const detail = avironFirebase.error ? ' (' + avironFirebase.error.message + ')' : '';
+                showMessage(messageContainerId, 'Firebase not initialized' + detail + '. Please check firebase-config.js.', 'error');
+                return false;
+            }
+            return true;
+        }
+
+        function detachReportsListener() {
+            if (reportsQueryRef && reportsListenerCallback) {
+                reportsQueryRef.off('value', reportsListenerCallback);
+            }
+            reportsQueryRef = null;
+            reportsListenerCallback = null;
+        }
+
+        // Ensure a user profile document exists in RTDB without overwriting an existing role/profile
+        function ensureUserProfile(user, defaults) {
+            const userRef = db.ref('users/' + user.uid);
+            return userRef.once('value').then((snapshot) => {
+                if (snapshot.exists()) {
+                    return snapshot.val();
+                }
+                const profile = {
+                    name: (defaults && defaults.name) || user.displayName || (user.email ? user.email.split('@')[0] : 'User'),
+                    email: user.email || '',
+                    role: 'user',
+                    phone: '',
+                    emergencyContacts: [],
+                    settings: {
+                        notificationsEnabled: true,
+                        emailNotifications: true,
+                        autoLocation: true
+                    },
+                    createdAt: firebase.database.ServerValue.TIMESTAMP
+                };
+                return userRef.set(profile).then(() => profile);
+            });
+        }
 
         // Initialize app
         document.addEventListener('DOMContentLoaded', function () {
-            // Check authentication state
-            if (firebaseInitialized) {
-                const auth = firebase.auth();
+            if (firebaseInitialized && auth) {
                 auth.onAuthStateChanged(function (user) {
+                    if (isRegistering) return;
                     if (user) {
                         currentUser = user;
-                        loadUserProfile();
-                        showUserInterface();
+                        autoLocationChecked = false;
+                        ensureUserProfile(user)
+                            .then(() => {
+                                loadUserProfile();
+                                showUserInterface();
+                            })
+                            .catch((error) => {
+                                console.error('[AVIRON] Failed to initialize user profile:', error);
+                                showUserInterface();
+                                showMessage('user-messages', 'Warning: Could not load profile from database: ' + error.message, 'error');
+                            });
                     } else {
+                        detachReportsListener();
+                        currentUser = null;
+                        emergencyContacts = [];
+                        userLocation = null;
+                        autoLocationChecked = false;
                         showLoginInterface();
                     }
                 });
             } else {
                 showLoginInterface();
+                ensureFirebaseReady('login-messages');
             }
-
-            // Set up search and filter listeners
-            document.getElementById('search-reports').addEventListener('input', filterReports);
-            document.getElementById('filter-type').addEventListener('change', filterReports);
-            document.getElementById('filter-status').addEventListener('change', filterReports);
         });
 
         // Authentication Functions
         function loginWithEmail() {
-            if (!firebaseInitialized) {
-                showMessage('login-messages', 'Firebase not initialized. Please check your configuration.', 'error');
-                return;
-            }
+            if (!ensureFirebaseReady('login-messages')) return;
 
-            const email = document.getElementById('login-email').value;
+            const email = document.getElementById('login-email').value.trim();
             const password = document.getElementById('login-password').value;
 
             if (!email || !password) {
@@ -1192,12 +1236,9 @@
                 return;
             }
 
-            const auth = firebase.auth();
-
             auth.signInWithEmailAndPassword(email, password)
-                .then((userCredential) => {
+                .then(() => {
                     showMessage('login-messages', 'Login successful! Redirecting...', 'success');
-                    // The auth state change listener will handle the UI update
                 })
                 .catch(error => {
                     let errorMessage = 'Login failed: ';
@@ -1220,6 +1261,9 @@
                         case 'auth/invalid-credential':
                             errorMessage += 'Invalid email or password.';
                             break;
+                        case 'auth/operation-not-allowed':
+                            errorMessage += 'Email/Password sign-in is not enabled in Firebase Console.';
+                            break;
                         default:
                             errorMessage += error.message;
                     }
@@ -1228,17 +1272,13 @@
         }
 
         function loginWithGoogle() {
-            if (!firebaseInitialized) {
-                showMessage('login-messages', 'Firebase not initialized. Please check your configuration.', 'error');
-                return;
-            }
+            if (!ensureFirebaseReady('login-messages')) return;
 
             const provider = new firebase.auth.GoogleAuthProvider();
-            const auth = firebase.auth();
             auth.signInWithPopup(provider)
                 .then((result) => {
                     showMessage('login-messages', 'Google login successful! Redirecting...', 'success');
-                    // The auth state change listener will handle the UI update
+                    return ensureUserProfile(result.user);
                 })
                 .catch(error => {
                     let errorMessage = 'Google login failed: ';
@@ -1252,6 +1292,12 @@
                         case 'auth/cancelled-popup-request':
                             errorMessage += 'Login was cancelled.';
                             break;
+                        case 'auth/unauthorized-domain':
+                            errorMessage += 'This domain is not authorized in Firebase Console -> Authentication -> Settings.';
+                            break;
+                        case 'auth/operation-not-allowed':
+                            errorMessage += 'Google sign-in is not enabled in Firebase Console.';
+                            break;
                         default:
                             errorMessage += error.message;
                     }
@@ -1260,13 +1306,10 @@
         }
 
         function registerWithEmail() {
-            if (!firebaseInitialized) {
-                showMessage('login-messages', 'Firebase not initialized. Please check your configuration.', 'error');
-                return;
-            }
+            if (!ensureFirebaseReady('login-messages')) return;
 
-            const name = document.getElementById('register-name').value;
-            const email = document.getElementById('register-email').value;
+            const name = document.getElementById('register-name').value.trim();
+            const email = document.getElementById('register-email').value.trim();
             const password = document.getElementById('register-password').value;
 
             if (!name || !email || !password) {
@@ -1279,28 +1322,39 @@
                 return;
             }
 
-            const auth = firebase.auth();
-            const db = firebase.database();
+            isRegistering = true;
+            let createdUser = null;
 
             auth.createUserWithEmailAndPassword(email, password)
                 .then((userCredential) => {
-                    console.log('Registration successful:', userCredential.user);
-                    // Save user profile
-                    return db.ref('users/' + userCredential.user.uid).set({
+                    createdUser = userCredential.user;
+                    return createdUser.updateProfile({ displayName: name }).catch(() => null);
+                })
+                .then(() => {
+                    return db.ref('users/' + createdUser.uid).set({
                         name: name,
                         email: email,
-                        role: 'user', // Default role for main portal
+                        role: 'user',
                         phone: '',
                         emergencyContacts: [],
+                        settings: {
+                            notificationsEnabled: true,
+                            emailNotifications: true,
+                            autoLocation: true
+                        },
                         createdAt: firebase.database.ServerValue.TIMESTAMP
                     });
                 })
                 .then(() => {
-                    showMessage('login-messages', 'Account created successfully! You are now logged in.', 'success');
+                    isRegistering = false;
+                    currentUser = createdUser;
                     hideRegister();
-                    // The auth state change listener will handle the UI update
+                    loadUserProfile();
+                    showUserInterface();
+                    showMessage('user-messages', 'Account created successfully! Welcome to AVIRON.', 'success');
                 })
                 .catch(error => {
+                    isRegistering = false;
                     let errorMessage = 'Registration failed: ';
                     switch (error.code) {
                         case 'auth/email-already-in-use':
@@ -1323,89 +1377,82 @@
         }
 
         function logout() {
-            if (!firebaseInitialized) {
-                showMessage('login-messages', 'Firebase not initialized', 'error');
-                return;
-            }
+            if (!ensureFirebaseReady('login-messages')) return;
 
-            const auth = firebase.auth();
+            detachReportsListener();
             auth.signOut().then(() => {
                 showMessage('login-messages', 'Logged out successfully', 'success');
-                if (reportsListener) {
-                    reportsListener();
-                }
             }).catch(error => {
                 showMessage('login-messages', 'Logout failed: ' + error.message, 'error');
             });
         }
 
-
         // UI Functions
+        function setActiveNav(desktopId, bottomId) {
+            const desktopEl = desktopId ? document.getElementById(desktopId) : null;
+            const bottomEl = bottomId ? document.getElementById(bottomId) : null;
+            if (desktopEl) desktopEl.classList.add('active');
+            if (bottomEl) bottomEl.classList.add('active');
+        }
+
         function showTab(tabName) {
-            // Hide all tabs
             const tabs = document.querySelectorAll('.content-area');
             tabs.forEach(tab => tab.classList.remove('active'));
 
-            // Show selected tab
-            document.getElementById(tabName).classList.add('active');
+            document.querySelectorAll('.nav-tab').forEach(tab => tab.classList.remove('active'));
+            document.querySelectorAll('.bottom-nav-item').forEach(item => item.classList.remove('active'));
 
-            // Update navigation
-            const navTabs = document.querySelectorAll('.nav-tab');
-            navTabs.forEach(tab => tab.classList.remove('active'));
-
-            // Update bottom navigation
-            const bottomNavItems = document.querySelectorAll('.bottom-nav-item');
-            bottomNavItems.forEach(item => item.classList.remove('active'));
-
-            // Update desktop navigation
-            if (tabName === 'user-home') {
-                document.getElementById('user-home-tab').classList.add('active');
-                document.getElementById('bottom-home-tab').classList.add('active');
-            } else if (tabName === 'status') {
-                document.getElementById('status-tab').classList.add('active');
-                document.getElementById('bottom-status-tab').classList.add('active');
-                loadUserReports();
-            } else if (tabName === 'profile') {
-                document.getElementById('profile-tab').classList.add('active');
-                document.getElementById('bottom-profile-tab').classList.add('active');
-            } else if (tabName === 'settings') {
-                document.getElementById('settings-tab').classList.add('active');
-                document.getElementById('bottom-settings-tab').classList.add('active');
-            } else if (tabName === 'rescue-dashboard') {
-                document.getElementById('rescue-dashboard-tab').classList.add('active');
-                document.getElementById('bottom-rescue-tab').classList.add('active');
+            // Register form lives inside the #login section
+            if (tabName === 'register') {
+                document.getElementById('login').classList.add('active');
+                setActiveNav('register-tab', null);
+                showRegister();
+                return;
             }
 
-            // Load specific content
-            if (tabName === 'profile') {
+            if (tabName === 'login') {
+                document.getElementById('login').classList.add('active');
+                setActiveNav('login-tab', null);
+                hideRegister();
+                return;
+            }
+
+            const target = document.getElementById(tabName);
+            if (target) {
+                target.classList.add('active');
+            }
+
+            if (tabName === 'user-home') {
+                setActiveNav('user-home-tab', 'bottom-home-tab');
+            } else if (tabName === 'status') {
+                setActiveNav('status-tab', 'bottom-status-tab');
+                loadUserReports();
+            } else if (tabName === 'profile') {
+                setActiveNav('profile-tab', 'bottom-profile-tab');
                 loadUserProfile();
                 loadUserReports();
-            } else if (tabName === 'status') {
-                loadStatusDashboard();
+            } else if (tabName === 'settings') {
+                setActiveNav('settings-tab', 'bottom-settings-tab');
+                loadUserProfile();
             }
         }
 
         function showLoginInterface() {
-            // Show login/register tabs
             document.getElementById('login-tab').style.display = 'block';
             document.getElementById('register-tab').style.display = 'block';
 
-            // Hide user navigation
             document.getElementById('user-home-tab').style.display = 'none';
             document.getElementById('status-tab').style.display = 'none';
             document.getElementById('profile-tab').style.display = 'none';
             document.getElementById('settings-tab').style.display = 'none';
 
-            // Hide mobile bottom navigation
             document.getElementById('bottom-home-tab').style.display = 'none';
             document.getElementById('bottom-profile-tab').style.display = 'none';
             document.getElementById('bottom-settings-tab').style.display = 'none';
             document.getElementById('bottom-status-tab').style.display = 'none';
 
-            // Hide header logout button
             document.getElementById('header-logout-btn').style.display = 'none';
 
-            // Center the logo when logged out
             document.getElementById('header-content').classList.add('logged-out');
             document.getElementById('header-left').classList.add('logged-out');
 
@@ -1413,26 +1460,21 @@
         }
 
         function showUserInterface() {
-            // Hide login/register tabs
             document.getElementById('login-tab').style.display = 'none';
             document.getElementById('register-tab').style.display = 'none';
 
-            // Show user navigation
             document.getElementById('user-home-tab').style.display = 'block';
             document.getElementById('status-tab').style.display = 'block';
             document.getElementById('profile-tab').style.display = 'block';
             document.getElementById('settings-tab').style.display = 'block';
 
-            // Show mobile bottom navigation
             document.getElementById('bottom-home-tab').style.display = 'flex';
             document.getElementById('bottom-profile-tab').style.display = 'flex';
             document.getElementById('bottom-settings-tab').style.display = 'flex';
             document.getElementById('bottom-status-tab').style.display = 'flex';
 
-            // Show header logout button
             document.getElementById('header-logout-btn').style.display = 'block';
 
-            // Remove logged-out classes to show normal layout
             document.getElementById('header-content').classList.remove('logged-out');
             document.getElementById('header-left').classList.remove('logged-out');
 
@@ -1441,12 +1483,12 @@
 
         function showRegister() {
             document.getElementById('register-form').style.display = 'block';
-            document.getElementById('register-link-text').innerHTML = 'Already have an account? <a href="#" onclick="hideRegister()" style="color: #00ffff; text-decoration: none;">Login here</a>';
+            document.getElementById('register-link-text').innerHTML = 'Already have an account? <a href="#" onclick="showTab(\'login\'); return false;" style="color: #00ffff; text-decoration: none;">Login here</a>';
         }
 
         function hideRegister() {
             document.getElementById('register-form').style.display = 'none';
-            document.getElementById('register-link-text').innerHTML = 'Don\'t have an account? <a href="#" onclick="showRegister()" style="color: #00ffff; text-decoration: none;">Register here</a>';
+            document.getElementById('register-link-text').innerHTML = 'Don\'t have an account? <a href="#" onclick="showTab(\'register\'); return false;" style="color: #00ffff; text-decoration: none;">Register here</a>';
         }
 
         // Location Functions
@@ -1467,10 +1509,9 @@
                     };
 
                     const coordinates = `${userLocation.lat.toFixed(6)}, ${userLocation.lng.toFixed(6)}`;
-                    locationInfo.innerHTML = `📍 Coordinates: ${coordinates}`;
+                    locationInfo.textContent = `📍 Coordinates: ${coordinates}`;
                     document.getElementById('reporter-location').value = coordinates;
 
-                    // Get location name using reverse geocoding
                     getLocationName(userLocation.lat, userLocation.lng);
                 },
                 function (error) {
@@ -1489,115 +1530,141 @@
                             errorMessage += 'Unknown error';
                             break;
                     }
-                    locationInfo.innerHTML = `<span style="color: #ff4444;">${errorMessage}</span>`;
+                    locationInfo.innerHTML = `<span style="color: #ff4444;">${escapeHtml(errorMessage)}</span>`;
                 }
             );
         }
 
         function getLocationName(lat, lng) {
-            // Using OpenStreetMap Nominatim API for reverse geocoding
             fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&addressdetails=1`)
                 .then(response => response.json())
                 .then(data => {
                     if (data && data.display_name) {
-                        const locationName = data.display_name.split(',').slice(0, 3).join(', '); // Get first 3 parts
+                        const locationName = data.display_name.split(',').slice(0, 3).join(', ');
                         const locationInfo = document.getElementById('location-info');
                         locationInfo.innerHTML = `
-                            <div style="color: #00ff00;">📍 Coordinates: ${lat.toFixed(6)}, ${lng.toFixed(6)}</div>
-                            <div style="color: #00ffff; font-size: 14px; margin-top: 5px;">📍 ${locationName}</div>
+                            <div style="color: #00ff00;">📍 Coordinates: ${escapeHtml(lat.toFixed(6))}, ${escapeHtml(lng.toFixed(6))}</div>
+                            <div style="color: #00ffff; font-size: 14px; margin-top: 5px;">📍 ${escapeHtml(locationName)}</div>
                         `;
-
-                        // Store location name for the report
-                        userLocation.name = locationName;
+                        if (userLocation) {
+                            userLocation.name = locationName;
+                        }
                     }
                 })
                 .catch(error => {
                     console.log('Reverse geocoding failed:', error);
-                    // Don't show error to user, coordinates are still captured
                 });
         }
 
         // Emergency Report Functions
         function submitEmergencyReport() {
-            const location = document.getElementById('reporter-location').value;
+            if (!ensureFirebaseReady('user-messages')) return;
+            if (!currentUser) {
+                showMessage('user-messages', 'Please log in to submit a report.', 'error');
+                return;
+            }
+
+            const location = document.getElementById('reporter-location').value.trim();
             const disasterType = document.getElementById('disaster-type').value;
-            const description = document.getElementById('disaster-description').value;
+            const description = document.getElementById('disaster-description').value.trim();
 
             if (!location || !disasterType || !description) {
                 showMessage('user-messages', 'Please fill in all fields', 'error');
                 return;
             }
 
-            // Get user name from profile
-            const db = firebase.database();
-            db.ref('users/' + currentUser.uid).once('value').then(snapshot => {
-                const userData = snapshot.val();
-                const reporterName = userData ? userData.name : 'Unknown User';
+            db.ref('users/' + currentUser.uid).once('value')
+                .then(snapshot => {
+                    const userData = snapshot.val();
+                    const reporterName = (userData && userData.name) || currentUser.displayName || 'Unknown User';
 
-                const reportData = {
-                    reporterName: reporterName,
-                    location: location,
-                    locationName: userLocation ? userLocation.name : null,
-                    disasterType: disasterType,
-                    description: description,
-                    userId: currentUser.uid,
-                    userEmail: currentUser.email,
-                    status: 'pending',
-                    coordinates: userLocation,
-                    timestamp: firebase.database.ServerValue.TIMESTAMP,
-                    createdAt: new Date().toISOString()
-                };
+                    const reportData = {
+                        reporterName: reporterName,
+                        location: location,
+                        locationName: userLocation && userLocation.name ? userLocation.name : null,
+                        disasterType: disasterType,
+                        description: description,
+                        userId: currentUser.uid,
+                        userEmail: currentUser.email || '',
+                        status: 'pending',
+                        coordinates: userLocation ? { lat: userLocation.lat, lng: userLocation.lng } : null,
+                        timestamp: firebase.database.ServerValue.TIMESTAMP,
+                        createdAt: new Date().toISOString()
+                    };
 
-                db.ref('emergencyReports').push(reportData)
-                    .then(() => {
-                        showMessage('user-messages', 'Emergency report submitted successfully! Help is on the way.', 'success');
-                        // Clear form
-                        document.getElementById('reporter-location').value = '';
-                        document.getElementById('disaster-type').value = '';
-                        document.getElementById('disaster-description').value = '';
-                        userLocation = null;
-                        document.getElementById('location-info').innerHTML = '';
-                    })
-                    .catch(error => {
-                        showMessage('user-messages', 'Failed to submit report: ' + error.message, 'error');
-                    });
-            });
+                    return db.ref('emergencyReports').push(reportData);
+                })
+                .then(() => {
+                    showMessage('user-messages', 'Emergency report submitted successfully! Help is on the way.', 'success');
+                    document.getElementById('reporter-location').value = '';
+                    document.getElementById('disaster-type').value = '';
+                    document.getElementById('disaster-description').value = '';
+                    userLocation = null;
+                    document.getElementById('location-info').innerHTML = '';
+                })
+                .catch(error => {
+                    showMessage('user-messages', 'Failed to submit report: ' + error.message, 'error');
+                });
         }
 
         // Profile Functions
-        function loadUserProfile() {
-            if (!currentUser) return;
+        function normalizeContacts(rawContacts) {
+            if (Array.isArray(rawContacts)) {
+                return rawContacts.filter(Boolean);
+            }
+            if (rawContacts && typeof rawContacts === 'object') {
+                return Object.values(rawContacts).filter(Boolean);
+            }
+            return [];
+        }
 
-            const db = firebase.database();
-            db.ref('users/' + currentUser.uid).once('value').then(snapshot => {
-                if (snapshot.exists()) {
-                    const userData = snapshot.val();
-                    document.getElementById('profile-name').value = userData.name || '';
-                    document.getElementById('profile-email').value = userData.email || '';
+        function loadUserProfile() {
+            if (!firebaseInitialized || !currentUser) return;
+
+            db.ref('users/' + currentUser.uid).once('value')
+                .then(snapshot => {
+                    const userData = snapshot.exists() ? snapshot.val() : {};
+                    document.getElementById('profile-name').value = userData.name || currentUser.displayName || '';
+                    document.getElementById('profile-email').value = userData.email || currentUser.email || '';
                     document.getElementById('profile-phone').value = userData.phone || '';
 
-                    // Load emergency contacts
-                    loadEmergencyContacts(userData.emergencyContacts || []);
-                }
-            });
+                    // Sync emergency contacts state
+                    emergencyContacts = normalizeContacts(userData.emergencyContacts);
+                    loadEmergencyContacts(emergencyContacts);
+
+                    // Sync saved settings
+                    const settings = userData.settings || {};
+                    document.getElementById('notifications-enabled').checked = settings.notificationsEnabled !== false;
+                    document.getElementById('email-notifications').checked = settings.emailNotifications !== false;
+                    document.getElementById('auto-location').checked = settings.autoLocation !== false;
+
+                    if (settings.autoLocation !== false && !autoLocationChecked) {
+                        autoLocationChecked = true;
+                        checkAutoLocation(true);
+                    }
+                })
+                .catch(error => {
+                    showMessage('profile-messages', 'Failed to load profile: ' + error.message, 'error');
+                });
         }
 
         function loadEmergencyContacts(contacts) {
+            emergencyContacts = normalizeContacts(contacts);
             const container = document.getElementById('emergency-contacts-list');
             container.innerHTML = '';
 
-            if (contacts.length === 0) {
+            if (emergencyContacts.length === 0) {
                 container.innerHTML = '<p style="color: #cccccc; text-align: center; padding: 20px;">No emergency contacts added yet.</p>';
                 return;
             }
 
-            contacts.forEach((contact, index) => {
+            emergencyContacts.forEach((contact, index) => {
                 const contactDiv = document.createElement('div');
                 contactDiv.className = 'emergency-contact-item';
                 contactDiv.innerHTML = `
                     <div class="emergency-contact-info">
-                        <div class="emergency-contact-name">${contact.name}</div>
-                        <div class="emergency-contact-phone">${contact.phone}</div>
+                        <div class="emergency-contact-name">${escapeHtml(contact.name)}</div>
+                        <div class="emergency-contact-phone">${escapeHtml(contact.phone)}</div>
                     </div>
                     <div class="emergency-contact-actions">
                         <button class="btn btn-secondary btn-small" onclick="editEmergencyContact(${index})">Edit</button>
@@ -1609,61 +1676,65 @@
         }
 
         function updateProfile() {
-            const name = document.getElementById('profile-name').value;
-            const phone = document.getElementById('profile-phone').value;
+            if (!ensureFirebaseReady('profile-messages') || !currentUser) return;
+
+            const name = document.getElementById('profile-name').value.trim();
+            const phone = document.getElementById('profile-phone').value.trim();
 
             if (!name) {
                 showMessage('profile-messages', 'Name is required', 'error');
                 return;
             }
 
-            // Get current emergency contacts
-            const db = firebase.database();
-            db.ref('users/' + currentUser.uid).once('value').then(snapshot => {
-                const userData = snapshot.val();
-                const emergencyContacts = userData ? userData.emergencyContacts || [] : [];
+            db.ref('users/' + currentUser.uid).once('value')
+                .then(snapshot => {
+                    const userData = snapshot.val() || {};
+                    const contacts = normalizeContacts(userData.emergencyContacts || emergencyContacts);
 
-                db.ref('users/' + currentUser.uid).update({
-                    name: name,
-                    phone: phone,
-                    emergencyContacts: emergencyContacts,
-                    updatedAt: firebase.database.ServerValue.TIMESTAMP
-                })
-                    .then(() => {
-                        showMessage('profile-messages', 'Profile updated successfully!', 'success');
-                    })
-                    .catch(error => {
-                        showMessage('profile-messages', 'Failed to update profile: ' + error.message, 'error');
+                    return db.ref('users/' + currentUser.uid).update({
+                        name: name,
+                        phone: phone,
+                        emergencyContacts: contacts,
+                        updatedAt: firebase.database.ServerValue.TIMESTAMP
                     });
-            });
+                })
+                .then(() => {
+                    showMessage('profile-messages', 'Profile updated successfully!', 'success');
+                })
+                .catch(error => {
+                    showMessage('profile-messages', 'Failed to update profile: ' + error.message, 'error');
+                });
         }
 
         function loadUserReports() {
-            if (!currentUser) return;
+            if (!firebaseInitialized || !currentUser) return;
 
-            const db = firebase.database();
-            db.ref('emergencyReports').orderByChild('userId').equalTo(currentUser.uid).once('value').then(snapshot => {
+            detachReportsListener();
+            reportsQueryRef = db.ref('emergencyReports').orderByChild('userId').equalTo(currentUser.uid);
+            reportsListenerCallback = (snapshot) => {
                 const reports = [];
                 if (snapshot.exists()) {
                     snapshot.forEach(childSnapshot => {
                         reports.push({ id: childSnapshot.key, ...childSnapshot.val() });
                     });
                 }
-
                 displayUserReports(reports);
+            };
+
+            reportsQueryRef.on('value', reportsListenerCallback, (error) => {
+                console.error('[AVIRON] Failed to load reports:', error);
+                showMessage('status-messages', 'Failed to load emergency reports: ' + error.message, 'error');
             });
         }
 
-        // Rescue Dashboard Functions
-
         // Settings Functions
         function saveSettings() {
+            if (!ensureFirebaseReady('settings-messages') || !currentUser) return;
+
             const notificationsEnabled = document.getElementById('notifications-enabled').checked;
             const emailNotifications = document.getElementById('email-notifications').checked;
             const autoLocation = document.getElementById('auto-location').checked;
 
-            // Save settings to user profile
-            const db = firebase.database();
             db.ref('users/' + currentUser.uid).update({
                 settings: {
                     notificationsEnabled: notificationsEnabled,
@@ -1681,14 +1752,19 @@
         }
 
         function changePassword() {
-            const newPassword = prompt('Enter new password:');
+            if (!ensureFirebaseReady('settings-messages') || !currentUser) return;
+
+            const newPassword = prompt('Enter new password (min 6 characters):');
             if (newPassword && newPassword.length >= 6) {
                 currentUser.updatePassword(newPassword)
                     .then(() => {
                         showMessage('settings-messages', 'Password updated successfully!', 'success');
                     })
                     .catch(error => {
-                        showMessage('settings-messages', 'Failed to update password: ' + error.message, 'error');
+                        const msg = error.code === 'auth/requires-recent-login'
+                            ? 'Please log out and log back in before changing your password.'
+                            : error.message;
+                        showMessage('settings-messages', 'Failed to update password: ' + msg, 'error');
                     });
             } else if (newPassword) {
                 showMessage('settings-messages', 'Password must be at least 6 characters long', 'error');
@@ -1696,27 +1772,47 @@
         }
 
         function deleteAccount() {
-            if (confirm('Are you sure you want to delete your account? This action cannot be undone.')) {
-                // Delete user data
-                const db = firebase.database();
-                db.ref('users/' + currentUser.uid).remove()
-                    .then(() => {
-                        // Delete user account
-                        return currentUser.delete();
-                    })
-                    .then(() => {
-                        showMessage('settings-messages', 'Account deleted successfully', 'success');
-                        showLoginInterface();
-                    })
-                    .catch(error => {
-                        showMessage('settings-messages', 'Failed to delete account: ' + error.message, 'error');
-                    });
+            if (!ensureFirebaseReady('settings-messages') || !currentUser) return;
+
+            if (!confirm('Are you sure you want to delete your account? This action cannot be undone.')) {
+                return;
             }
+
+            const uid = currentUser.uid;
+            const userRef = db.ref('users/' + uid);
+            let backupData = null;
+
+            detachReportsListener();
+            userRef.once('value')
+                .then((snapshot) => {
+                    backupData = snapshot.exists() ? snapshot.val() : null;
+                    return currentUser.delete();
+                })
+                .then(() => {
+                    // Best-effort cleanup after auth deletion (may require admin rules)
+                    return userRef.remove().catch(() => null);
+                })
+                .then(() => {
+                    showMessage('login-messages', 'Account deleted successfully', 'success');
+                    showLoginInterface();
+                })
+                .catch(error => {
+                    if (error.code === 'auth/requires-recent-login') {
+                        showMessage('settings-messages', 'For security, please log out and log back in before deleting your account.', 'error');
+                    } else {
+                        showMessage('settings-messages', 'Failed to delete account: ' + error.message, 'error');
+                    }
+                    if (backupData && currentUser) {
+                        loadUserReports();
+                    }
+                });
         }
 
         // Utility Functions
         function showMessage(containerId, message, type) {
             const container = document.getElementById(containerId);
+            if (!container) return;
+
             const messageDiv = document.createElement('div');
             messageDiv.className = `message message-${type}`;
             messageDiv.textContent = message;
@@ -1724,7 +1820,6 @@
             container.innerHTML = '';
             container.appendChild(messageDiv);
 
-            // Auto-hide success messages
             if (type === 'success') {
                 setTimeout(() => {
                     messageDiv.remove();
@@ -1733,91 +1828,90 @@
         }
 
         // Auto-location for emergency reports if enabled
-        function checkAutoLocation() {
-            const db = firebase.database();
-            db.ref('users/' + currentUser.uid).once('value').then(snapshot => {
-                if (snapshot.exists() && snapshot.val().settings && snapshot.val().settings.autoLocation) {
-                    getCurrentLocation();
-                }
-            });
+        function checkAutoLocation(skipDbCheck) {
+            if (!firebaseInitialized || !currentUser) return;
+            const locationInput = document.getElementById('reporter-location');
+            if (locationInput && locationInput.value.trim()) return;
+
+            if (skipDbCheck) {
+                getCurrentLocation();
+                return;
+            }
+
+            db.ref('users/' + currentUser.uid + '/settings/autoLocation').once('value')
+                .then(snapshot => {
+                    if (snapshot.val() === true) {
+                        getCurrentLocation();
+                    }
+                })
+                .catch(() => null);
         }
 
-        // Initialize auto-location when user home tab is shown
         document.getElementById('user-home-tab').addEventListener('click', function () {
-            setTimeout(checkAutoLocation, 500);
+            setTimeout(() => checkAutoLocation(false), 500);
         });
 
         // Emergency Contact Management
-        let emergencyContacts = [];
+        function persistEmergencyContacts(successMessage) {
+            return db.ref('users/' + currentUser.uid).update({
+                emergencyContacts: emergencyContacts,
+                updatedAt: firebase.database.ServerValue.TIMESTAMP
+            }).then(() => {
+                loadEmergencyContacts(emergencyContacts);
+                showMessage('profile-messages', successMessage, 'success');
+            }).catch(error => {
+                showMessage('profile-messages', 'Failed to save emergency contacts: ' + error.message, 'error');
+            });
+        }
 
         function addEmergencyContact() {
+            if (!ensureFirebaseReady('profile-messages') || !currentUser) return;
+
             if (emergencyContacts.length >= 3) {
                 showMessage('profile-messages', 'Maximum 3 emergency contacts allowed', 'error');
                 return;
             }
 
             const name = prompt('Enter emergency contact name:');
-            if (!name) return;
+            if (!name || !name.trim()) return;
 
             const phone = prompt('Enter emergency contact phone number:');
-            if (!phone) return;
+            if (!phone || !phone.trim()) return;
 
-            const newContact = { name: name, phone: phone };
-            emergencyContacts.push(newContact);
-
-            // Update in database
-            const db = firebase.database();
-            db.ref('users/' + currentUser.uid).update({
-                emergencyContacts: emergencyContacts,
-                updatedAt: firebase.database.ServerValue.TIMESTAMP
-            }).then(() => {
-                loadEmergencyContacts(emergencyContacts);
-                showMessage('profile-messages', 'Emergency contact added successfully!', 'success');
-            });
+            emergencyContacts.push({ name: name.trim(), phone: phone.trim() });
+            persistEmergencyContacts('Emergency contact added successfully!');
         }
 
         function editEmergencyContact(index) {
+            if (!ensureFirebaseReady('profile-messages') || !currentUser) return;
             const contact = emergencyContacts[index];
+            if (!contact) return;
+
             const newName = prompt('Enter new name:', contact.name);
-            if (!newName) return;
+            if (!newName || !newName.trim()) return;
 
             const newPhone = prompt('Enter new phone number:', contact.phone);
-            if (!newPhone) return;
+            if (!newPhone || !newPhone.trim()) return;
 
-            emergencyContacts[index] = { name: newName, phone: newPhone };
-
-            // Update in database
-            const db = firebase.database();
-            db.ref('users/' + currentUser.uid).update({
-                emergencyContacts: emergencyContacts,
-                updatedAt: firebase.database.ServerValue.TIMESTAMP
-            }).then(() => {
-                loadEmergencyContacts(emergencyContacts);
-                showMessage('profile-messages', 'Emergency contact updated successfully!', 'success');
-            });
+            emergencyContacts[index] = { name: newName.trim(), phone: newPhone.trim() };
+            persistEmergencyContacts('Emergency contact updated successfully!');
         }
 
         function deleteEmergencyContact(index) {
+            if (!ensureFirebaseReady('profile-messages') || !currentUser) return;
+            if (!emergencyContacts[index]) return;
+
             if (confirm('Are you sure you want to delete this emergency contact?')) {
                 emergencyContacts.splice(index, 1);
-
-                // Update in database
-                const db = firebase.database();
-                db.ref('users/' + currentUser.uid).update({
-                    emergencyContacts: emergencyContacts,
-                    updatedAt: firebase.database.ServerValue.TIMESTAMP
-                }).then(() => {
-                    loadEmergencyContacts(emergencyContacts);
-                    showMessage('profile-messages', 'Emergency contact deleted successfully!', 'success');
-                });
+                persistEmergencyContacts('Emergency contact deleted successfully!');
             }
         }
 
         // Profile Completion Functions
         function isProfileComplete() {
-            const name = document.getElementById('profile-name').value;
-            const phone = document.getElementById('profile-phone').value;
-            return name && phone;
+            const name = document.getElementById('profile-name').value.trim();
+            const phone = document.getElementById('profile-phone').value.trim();
+            return Boolean(name && phone);
         }
 
         function showProfileCompletionPopup() {
@@ -1845,73 +1939,58 @@
 
         // Status Dashboard Functions
         function loadStatusDashboard() {
-            if (!currentUser) return;
-
-            const db = firebase.database();
-
-            // Load user's emergency reports
-            db.ref('emergencyReports').orderByChild('userId').equalTo(currentUser.uid).once('value').then(snapshot => {
-                const reports = snapshot.val() || {};
-                const reportsArray = Object.values(reports);
-
-                displayUserReports(reportsArray);
-            });
+            loadUserReports();
         }
 
-        function displayUserReports(reports) {
-            const container = document.getElementById('user-emergency-reports');
-
-            if (reports.length === 0) {
-                container.innerHTML = '<p style="color: #cccccc; text-align: center; padding: 40px;">No emergency reports found. Submit your first report from the Home tab.</p>';
-                return;
-            }
-
-            // Sort by timestamp (newest first)
-            const sortedReports = reports.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-
+        function buildReportsHtml(sortedReports, prefix) {
             let html = '';
             sortedReports.forEach(report => {
-                const date = new Date(report.timestamp || report.createdAt).toLocaleString();
-                const statusClass = report.status === 'rescued' ? 'status-rescued' :
-                    report.status === 'arrived' ? 'status-arrived' :
-                        report.status === 'enroute' ? 'status-enroute' :
-                            report.status === 'assigned' ? 'status-assigned' :
-                                report.status === 'accepted' ? 'status-accepted' : 'status-pending';
+                const rawDate = report.timestamp || report.createdAt;
+                const date = rawDate ? new Date(rawDate).toLocaleString() : 'Unknown time';
+                const status = report.status || 'pending';
+                const statusClass = status === 'rescued' ? 'status-rescued' :
+                    status === 'arrived' ? 'status-arrived' :
+                        status === 'enroute' ? 'status-enroute' :
+                            status === 'assigned' ? 'status-assigned' :
+                                status === 'accepted' ? 'status-accepted' : 'status-pending';
 
-                const statusText = report.status === 'accepted' ? 'Accepted' :
-                    report.status === 'assigned' ? 'Team Assigned' :
-                        report.status === 'enroute' ? 'En Route' :
-                            report.status === 'arrived' ? 'Arrived' :
-                                report.status === 'rescued' ? 'Rescued' : 'Pending';
+                const statusText = status === 'accepted' ? 'Accepted' :
+                    status === 'assigned' ? 'Team Assigned' :
+                        status === 'enroute' ? 'En Route' :
+                            status === 'arrived' ? 'Arrived' :
+                                status === 'rescued' ? 'Rescued' : 'Pending';
+
+                const disasterTitle = (report.disasterType || 'emergency').toUpperCase();
+                const detailId = escapeHtml(prefix + '-' + report.id);
 
                 html += `
-                    <div class="report-card" onclick="toggleReportDetails('${report.id}')">
+                    <div class="report-card" onclick="toggleReportDetails('${detailId}')">
                         <div class="report-header">
                             <div>
-                                <div class="report-title">${report.disasterType.toUpperCase()}</div>
-                                <div style="color: #cccccc; font-size: 14px;">${date}</div>
+                                <div class="report-title">${escapeHtml(disasterTitle)}</div>
+                                <div style="color: #cccccc; font-size: 14px;">${escapeHtml(date)}</div>
                             </div>
-                            <span class="report-status ${statusClass}">${statusText}</span>
+                            <span class="report-status ${statusClass}">${escapeHtml(statusText)}</span>
                         </div>
                         
                         <div class="report-details">
-                            <div class="report-detail"><strong>Location:</strong> ${report.location}</div>
-                            ${report.locationName ? `<div class="report-detail"><strong>📍 Address:</strong> ${report.locationName}</div>` : ''}
-                            <div class="report-detail"><strong>Description:</strong> ${report.description}</div>
-                            ${report.coordinates ? `<div class="report-detail"><strong>Coordinates:</strong> ${report.coordinates.lat}, ${report.coordinates.lng}</div>` : ''}
-                            ${report.estimatedTime ? `<div class="report-detail"><strong>Estimated Help Time:</strong> ${report.estimatedTime}</div>` : ''}
-                            ${report.teamInfo ? `<div class="report-detail"><strong>Rescue Team:</strong> ${report.teamInfo}</div>` : ''}
-                            ${report.updateMessage ? `<div class="report-detail"><strong>Update:</strong> ${report.updateMessage}</div>` : ''}
+                            <div class="report-detail"><strong>Location:</strong> ${escapeHtml(report.location)}</div>
+                            ${report.locationName ? `<div class="report-detail"><strong>📍 Address:</strong> ${escapeHtml(report.locationName)}</div>` : ''}
+                            <div class="report-detail"><strong>Description:</strong> ${escapeHtml(report.description)}</div>
+                            ${report.coordinates ? `<div class="report-detail"><strong>Coordinates:</strong> ${escapeHtml(report.coordinates.lat)}, ${escapeHtml(report.coordinates.lng)}</div>` : ''}
+                            ${report.estimatedTime ? `<div class="report-detail"><strong>Estimated Help Time:</strong> ${escapeHtml(report.estimatedTime)}</div>` : ''}
+                            ${report.teamInfo ? `<div class="report-detail"><strong>Rescue Team:</strong> ${escapeHtml(report.teamInfo)}</div>` : ''}
+                            ${report.updateMessage ? `<div class="report-detail"><strong>Update:</strong> ${escapeHtml(report.updateMessage)}</div>` : ''}
                         </div>
                         
-                        <div class="report-details-expanded" id="details-${report.id}" style="display: none;">
+                        <div class="report-details-expanded" id="details-${detailId}" style="display: none;">
                             <div class="rescue-team-section">
                                 <h4 style="color: #00ffff; margin-bottom: 15px; border-bottom: 1px solid rgba(0, 255, 255, 0.3); padding-bottom: 8px;">Rescue Team Details</h4>
                                 <div class="rescue-team-info">
                                     <div class="team-member">
-                                        <div class="team-member-name">${report.assignedTeamName || 'Team Not Assigned'}</div>
-                                        <div class="team-member-phone">${report.assignedTeamPhone || 'Contact not available'}</div>
-                                        <div class="team-member-department">${report.assignedTeamDept || 'Department not specified'}</div>
+                                        <div class="team-member-name">${escapeHtml(report.assignedTeamName || report.teamInfo || 'Team Not Assigned')}</div>
+                                        <div class="team-member-phone">${escapeHtml(report.assignedTeamPhone || 'Contact not available')}</div>
+                                        <div class="team-member-department">${escapeHtml(report.assignedTeamDept || 'Department not specified')}</div>
                                     </div>
                                 </div>
                             </div>
@@ -1924,28 +2003,41 @@
                     </div>
                 `;
             });
+            return html;
+        }
 
-            container.innerHTML = html;
+        function displayUserReports(reports) {
+            const statusContainer = document.getElementById('user-emergency-reports');
+            const profileContainer = document.getElementById('user-reports-list');
+
+            if (!reports || reports.length === 0) {
+                const emptyMsg = '<p style="color: #cccccc; text-align: center; padding: 40px;">No emergency reports found. Submit your first report from the Home tab.</p>';
+                if (statusContainer) statusContainer.innerHTML = emptyMsg;
+                if (profileContainer) profileContainer.innerHTML = emptyMsg;
+                return;
+            }
+
+            const sortedReports = [...reports].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            if (statusContainer) statusContainer.innerHTML = buildReportsHtml(sortedReports, 'status');
+            if (profileContainer) profileContainer.innerHTML = buildReportsHtml(sortedReports, 'profile');
         }
 
         // Toggle report details
-        function toggleReportDetails(reportId) {
-            console.log('Toggle clicked for report:', reportId);
-            const detailsElement = document.getElementById('details-' + reportId);
+        function toggleReportDetails(detailId) {
+            const detailsElement = document.getElementById('details-' + detailId);
+            if (!detailsElement) return;
+
             const reportCard = detailsElement.closest('.report-card');
-            const toggleIcon = reportCard.querySelector('.toggle-icon');
-            const toggleText = reportCard.querySelector('.toggle-text');
+            const toggleText = reportCard ? reportCard.querySelector('.toggle-text') : null;
 
             if (detailsElement.style.display === 'none' || detailsElement.style.display === '') {
                 detailsElement.style.display = 'block';
-                reportCard.classList.add('expanded');
-                toggleText.textContent = 'Click to hide rescue team details';
-                console.log('Details expanded');
+                if (reportCard) reportCard.classList.add('expanded');
+                if (toggleText) toggleText.textContent = 'Click to hide rescue team details';
             } else {
                 detailsElement.style.display = 'none';
-                reportCard.classList.remove('expanded');
-                toggleText.textContent = 'Click to view rescue team details';
-                console.log('Details collapsed');
+                if (reportCard) reportCard.classList.remove('expanded');
+                if (toggleText) toggleText.textContent = 'Click to view rescue team details';
             }
         }
     </script>
